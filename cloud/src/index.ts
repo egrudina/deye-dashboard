@@ -5,7 +5,7 @@ import { calibrate, rollup, solcast, yasno, type JobStatus } from "./jobs.ts";
 import { onCron, onIngest, pushEndpoints } from "./notify.ts";
 import { analyse, dropBlips, loadContext, nowPayload, outageDurations, planPayload, sharedConfig } from "./summary.ts";
 import { haPayload } from "./ha.ts";
-import { getAllConfig, getUserSettings, putUserSettings, sharedPatch } from "./settings.ts";
+import { getAllConfig, getConfig, getUserSettings, putUserSettings, sharedPatch } from "./settings.ts";
 import { DAY, HOUR, kyivDate, kyivTime, addDays } from "./time.ts";
 
 const RAW_KEEP_MS = 7 * 24 * 3600 * 1000;
@@ -79,7 +79,7 @@ export default {
           case "/api/outage-log": return json(await apiOutageLog(env, url));
           case "/api/forecast-actual": return json(await apiForecastActual(env, url));
           case "/api/health": return json(await apiHealth(env));
-          case "/api/ha": return json(await haPayload(env));
+          case "/api/ha": return await haCached(env, ctx, url);
         }
       } catch (e) {
         if (e instanceof BadRequest) return json({ error: e.message }, 400);
@@ -106,7 +106,9 @@ export default {
     };
     if (controller.cron === "17 * * * *") {
       await run("purge", () => purge(env));
-      await run("calibrate", () => calibrate(env, now));
+      // Once a day: it scans weeks of raw samples (D1 rows_read). Retries hourly until it succeeds.
+      const last = await getConfig<{ at?: number }>(env.DB, "pv_factor").catch(() => null);
+      if (!last?.at || now - last.at > 23.5 * HOUR) await run("calibrate", () => calibrate(env, now));
       return;
     }
     // Every 15 minutes.
@@ -117,6 +119,19 @@ export default {
     void ctx;
   },
 } satisfies ExportedHandler<Env>;
+
+// Home Assistant polls every minute, possibly from several instances. Share one answer per data center
+// for 90 s across isolates (a 60 s poller hits every second time) (Cache API), so polling does not rerun the D1 reads each time.
+const HA_TTL_S = 90;
+async function haCached(env: Env, ctx: ExecutionContext, url: URL): Promise<Response> {
+  const key = new Request(`${url.origin}/api/ha?__cache=1`);
+  const cache = (caches as unknown as { default: Cache }).default;
+  const hit = await cache.match(key).catch(() => undefined);
+  if (hit) return json(await hit.json());
+  const body = await haPayload(env);
+  ctx.waitUntil(cache.put(key, json(body, 200, { "cache-control": `max-age=${HA_TTL_S}` })).catch(() => {}));
+  return json(body);
+}
 
 async function purge(env: Env) {
   const cutoff = Date.now() - RAW_KEEP_MS;

@@ -4,8 +4,9 @@
 import { integrateSpan, type PowerSample } from "./energy.ts";
 import { POWER_COLS } from "./jobs.ts";
 import { analyse, loadContext } from "./summary.ts";
-import { HOUR, MIN, addDays, kyivDate, kyivParts, kyivTime } from "./time.ts";
+import { DAY, HOUR, MIN, addDays, kyivDate, kyivParts, kyivTime } from "./time.ts";
 import { forecastEnergy } from "./solcast.ts";
+import { setConfig } from "./settings.ts";
 
 const iso = (ts: number | null | undefined) => (ts == null ? null : new Date(ts).toISOString());
 const r1 = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? null : Math.round(v * 10) / 10);
@@ -19,15 +20,37 @@ let cache: { at: number; body: unknown } | null = null;
 
 const TOTALS = ["load_wh", "load_a_wh", "load_b_wh", "load_c_wh", "pv_wh", "grid_import_wh", "batt_charge_wh", "batt_discharge_wh"] as const;
 
-async function energyTotals(env: Env, now: number) {
+type Totals = Record<(typeof TOTALS)[number], number>;
+// Running sum of the closed hours below `cut`, kept in config so a poll does not re-sum all of history (D1 rows_read).
+// Advanced by the hours between the stored cut and the new one; recomputed in full once a day so late backfills land.
+interface StoredTotals { cut: number; full_at: number; sums: Totals }
+const TOTALS_KEY = "ha_totals";
+const sumSql = (where: string) => `SELECT ${TOTALS.map((k) => `COALESCE(SUM(${k}), 0) AS ${k}`).join(", ")} FROM hourly WHERE ${where}`;
+
+async function closedTotals(env: Env, stored: StoredTotals | undefined, cut: number, now: number): Promise<Totals> {
+  if (stored && stored.cut === cut && now - stored.full_at < DAY) return stored.sums;
+  let next: StoredTotals;
+  if (stored && stored.cut < cut && now - stored.full_at < DAY) {
+    const d = await env.DB.prepare(sumSql("hour_ts >= ? AND hour_ts < ?")).bind(stored.cut, cut).first<Totals>();
+    const sums = { ...stored.sums };
+    for (const k of TOTALS) sums[k] += d?.[k] ?? 0;
+    next = { cut, full_at: stored.full_at, sums };
+  } else {
+    const all = await env.DB.prepare(sumSql("hour_ts < ?")).bind(cut).first<Totals>();
+    next = { cut, full_at: now, sums: Object.fromEntries(TOTALS.map((k) => [k, all?.[k] ?? 0])) as Totals };
+  }
+  await setConfig(env.DB, TOTALS_KEY, next).catch(() => {}); // next poll retries; the answer is still right
+  return next.sums;
+}
+
+async function energyTotals(env: Env, config: Record<string, unknown>, now: number) {
   // Closed, stable hours from the rollups; the last ~2 h from raw samples (same integration, so the sum never drops).
   const cut = Math.floor(now / HOUR) * HOUR - 2 * HOUR;
-  const [sum, raw] = await env.DB.batch([
-    env.DB.prepare(`SELECT ${TOTALS.map((k) => `COALESCE(SUM(${k}), 0) AS ${k}`).join(", ")} FROM hourly WHERE hour_ts < ?`).bind(cut),
-    env.DB.prepare(`SELECT ${POWER_COLS} FROM samples WHERE ts >= ? ORDER BY ts`).bind(cut - 5 * MIN),
+  const [s, raw] = await Promise.all([
+    closedTotals(env, config[TOTALS_KEY] as StoredTotals | undefined, cut, now),
+    env.DB.prepare(`SELECT ${POWER_COLS} FROM samples WHERE ts >= ? ORDER BY ts`).bind(cut - 5 * MIN).all<PowerSample>(),
   ]);
-  const tail = integrateSpan(raw.results as PowerSample[], cut, now);
-  const s = sum.results[0] as Record<(typeof TOTALS)[number], number>;
+  const tail = integrateSpan(raw.results, cut, now);
   const out: Record<string, number> = {};
   for (const k of TOTALS) out[k.replace(/_wh$/, "_kwh")] = r3((s[k] + tail[k]) / 1000);
   return out;
@@ -36,7 +59,8 @@ async function energyTotals(env: Env, now: number) {
 export async function haPayload(env: Env) {
   const now = Date.now();
   if (cache && now - cache.at < 20_000) return cache.body;
-  const [ctx, totals] = await Promise.all([loadContext(env, now), energyTotals(env, now)]);
+  const ctx = await loadContext(env, now);
+  const totals = await energyTotals(env, ctx.config, now);
   const a = analyse(ctx);
   const s = ctx.sample;
   const p = a.proj;
