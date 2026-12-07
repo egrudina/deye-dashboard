@@ -12,6 +12,8 @@
 #   sudo tools/card.sh write diskN test      pusher + override; .env uses YOUR test bot (tools/.env),
 #                                            keeps the real INVERTER_IP/SERIAL; original .env saved on the card
 #   sudo tools/card.sh write diskN prod      pusher + override; .env restored to the original (his bot)
+#   sudo tools/card.sh health diskN [remove] freeze protection: hardware watchdog, reboot on panic/lockup/hung
+#                                            I/O, health log every minute in /var/lib/deye-diag (pi/health/)
 #   sudo tools/card.sh show diskN            what is on the card now (no secret values printed)
 #
 # Guards: only external, physical disks of 15.9-256 GB. A disk image (hdiutil attach) is allowed only with
@@ -197,23 +199,71 @@ cmd_clone() {
   echo "Clone ready. Next: sudo $0 write $d test   (or prod)"
 }
 
-cmd_write() {
-  local d="$1" mode="${2:-}"; need_root write "$d" "$mode"
-  [ "$mode" = "test" ] || [ "$mode" = "prod" ] || die "mode must be 'test' or 'prod'"
-  guard_disk "$d"
-  local p; p="$(part_of "$d")"
+preflight() {  # $1 = diskN; sets p (partition) and T (tmp dir) in the caller; dies unless safe to write
+  guard_disk "$1"
+  p="$(part_of "$1")"
   [ -e "$p" ] || die "$p not found"
-  guard_unmounted "$d"
-  set +e; "$E2/e2fsck" -fn "$p" >/dev/null 2>&1; local rc=$?; set -e
+  guard_unmounted "$1"
+  set +e; "$E2/e2fsck" -fn "$p" >/dev/null 2>&1; rc=$?; set -e
   [ "$rc" -eq 0 ] || die "filesystem not clean (e2fsck -fn = $rc). Run: sudo $E2/e2fsck -fy $p"
   # e2fsck -n does not replay the journal and still returns 0. debugfs writes bypass the journal, so on the
   # next boot the Pi replays stale metadata over our changes (cross-linked blocks, 2026-11-12). Refuse.
   if dbg "features" "$p" | grep -q needs_recovery; then
     die "the journal has not been replayed (the Pi was powered off after its last boot). Run: sudo $E2/e2fsck -fy $p, then retry"
   fi
-
   T="$(mktemp -d)"; chmod 700 "$T"; trap 'rm -rf "${T:-}"' EXIT
   guard_card_content "$p" "$T"
+}
+
+# debugfs command builders (use the caller's $p). Only mkdir what is missing and rm what exists: debugfs
+# 'mkdir' on an existing name leaves an orphaned inode behind, so the commands must match the card exactly.
+kind() {  # $1 path on the card -> "dir", "file", "link", "other" or "" (missing)
+  local s; s="$(dbg "stat $1" "$p")"
+  grep -q 'Type: directory' <<<"$s" && { echo dir; return; }
+  grep -q 'Type: regular' <<<"$s" && { echo file; return; }
+  grep -q 'Type: symlink' <<<"$s" && { echo link; return; }
+  grep -q 'Inode:' <<<"$s" && { echo other; return; }
+  echo ""
+}
+ensure_dir() {  # $1 path, $2 uid
+  case "$(kind "$1")" in
+    dir) ;; "") echo "mkdir $1" ;; *) die "$1 exists and is not a directory" ;;
+  esac
+  echo "sif $1 uid $2"; echo "sif $1 gid $2"; echo "sif $1 mode 040755"
+}
+put() {  # $1 local file, $2 card path, $3 uid, $4 gid, $5 mode (e.g. 0100644)
+  case "$(kind "$2")" in
+    file) echo "rm $2" ;; "") ;; *) die "$2 exists and is not a regular file" ;;
+  esac
+  echo "cd ${2%/*}"; echo "write $1 ${2##*/}"
+  echo "sif $2 uid $3"; echo "sif $2 gid $4"; echo "sif $2 mode $5"
+}
+run_debugfs() {  # $1 command file; dies on any debugfs error message
+  "$E2/debugfs" -w -f "$1" "$p" > "$T/debugfs.log" 2>&1 || die "debugfs failed"
+  # With -f, debugfs echoes each command as "debugfs: ..."; anything else is an error message.
+  if grep -vE '^(debugfs( |:)|Allocated inode: [0-9]+$|$)' "$T/debugfs.log" | grep -q .; then
+    grep -vE '^(debugfs( |:)|Allocated inode: [0-9]+$|$)' "$T/debugfs.log" >&2
+    die "debugfs reported errors (above). Run: $E2/e2fsck -fn $p"
+  fi
+}
+verify() {  # $1 card path, $2 local file, $3 uid (= gid), $4 mode (4 octal digits)
+  rm -f "$T/rb"; dbg "dump $1 $T/rb" "$p" >/dev/null
+  cmp -s "$T/rb" "$2" || die "verify: $1 content differs"
+  local s; s="$(dbg "stat $1" "$p")"
+  grep -qE "Mode: +$4" <<<"$s" || die "verify: $1 mode is not $4"
+  grep -qE "^User: +$3 +Group: +$3" <<<"$s" || die "verify: $1 owner is not $3:$3"
+  echo "  ok  $4 uid=$3  $1"
+}
+verify_fsck() {
+  set +e; "$E2/e2fsck" -fn "$p" >/dev/null 2>&1; rc=$?; set -e
+  [ "$rc" -eq 0 ] || die "e2fsck -fn after writing = $rc"
+  echo "  ok  e2fsck clean"
+}
+
+cmd_write() {
+  local d="$1" mode="${2:-}"; need_root write "$d" "$mode"
+  [ "$mode" = "test" ] || [ "$mode" = "prod" ] || die "mode must be 'test' or 'prod'"
+  local p rc; preflight "$d"
 
   # Original .env: the saved copy if a previous 'test' run made one, else the card's .env.
   local orig="$T/env.original" has_saved=0
@@ -251,28 +301,6 @@ cmd_write() {
     die "CRLF line endings in the files above"
   fi
 
-  # debugfs commands. Only mkdir what is missing and rm what exists: debugfs 'mkdir' on an existing name
-  # leaves an orphaned inode behind, so the commands must match the card's current state exactly.
-  kind() {  # $1 path on the card -> "dir", "file", "other" or "" (missing)
-    local s; s="$(dbg "stat $1" "$p")"
-    grep -q 'Type: directory' <<<"$s" && { echo dir; return; }
-    grep -q 'Type: regular' <<<"$s" && { echo file; return; }
-    grep -q 'Inode:' <<<"$s" && { echo other; return; }
-    echo ""
-  }
-  ensure_dir() {  # $1 path, $2 uid
-    case "$(kind "$1")" in
-      dir) ;; "") echo "mkdir $1" ;; *) die "$1 exists and is not a directory" ;;
-    esac
-    echo "sif $1 uid $2"; echo "sif $1 gid $2"; echo "sif $1 mode 040755"
-  }
-  put() {  # $1 local file, $2 card path, $3 uid, $4 gid, $5 mode (e.g. 0100644)
-    case "$(kind "$2")" in
-      file) echo "rm $2" ;; "") ;; *) die "$2 exists and is not a regular file" ;;
-    esac
-    echo "cd ${2%/*}"; echo "write $1 ${2##*/}"
-    echo "sif $2 uid $3"; echo "sif $2 gid $4"; echo "sif $2 mode $5"
-  }
   local C="$T/cmds" f m
   {
     ensure_dir "$BOT/pusher" 1000
@@ -291,22 +319,8 @@ cmd_write() {
   } > "$C"
 
   echo ">> writing to $p ($mode)"
-  "$E2/debugfs" -w -f "$C" "$p" > "$T/debugfs.log" 2>&1 || die "debugfs failed"
-  # With -f, debugfs echoes each command as "debugfs: ..."; anything else is an error message.
-  if grep -vE '^(debugfs( |:)|Allocated inode: [0-9]+$|$)' "$T/debugfs.log" | grep -q .; then
-    grep -vE '^(debugfs( |:)|Allocated inode: [0-9]+$|$)' "$T/debugfs.log" >&2
-    die "debugfs reported errors (above). Run: $E2/e2fsck -fn $p"
-  fi
+  run_debugfs "$C"
 
-  # Verify: every file reads back identical, with the right owner and mode.
-  verify() {  # $1 card path, $2 local file, $3 uid, $4 mode (4 octal digits)
-    rm -f "$T/rb"; dbg "dump $1 $T/rb" "$p" >/dev/null
-    cmp -s "$T/rb" "$2" || die "verify: $1 content differs"
-    local s; s="$(dbg "stat $1" "$p")"
-    grep -qE "Mode: +$4" <<<"$s" || die "verify: $1 mode is not $4"
-    grep -qE "^User: +$3 +Group: +$3" <<<"$s" || die "verify: $1 owner is not $3:$3"
-    echo "  ok  $4 uid=$3  $1"
-  }
   echo ">> verifying"
   verify "$BOT/pusher/pusher.py" "$T/pusher.py" 1000 0644
   verify "$BOT/pusher/push_start.py" "$T/push_start.py" 1000 0644
@@ -320,9 +334,7 @@ cmd_write() {
     rm -f "$T/rb"; dbg "dump $BOT/pusher/.env.original $T/rb" "$p" >/dev/null
     [ ! -s "$T/rb" ] || die "verify: .env.original still on the card"
   fi
-  set +e; "$E2/e2fsck" -fn "$p" >/dev/null 2>&1; rc=$?; set -e
-  [ "$rc" -eq 0 ] || die "e2fsck -fn after writing = $rc"
-  echo "  ok  e2fsck clean"
+  verify_fsck
 
   if [ "$mode" = "test" ]; then
     echo "Card ready: TEST bot (from tools/.env), real inverter, pushes to $PUSH_URL."
@@ -330,6 +342,71 @@ cmd_write() {
   else
     echo "Card ready: PRODUCTION (his bot, his group), pushes to $PUSH_URL."
   fi
+  echo "Eject: diskutil eject /dev/$d"
+}
+
+# Freeze protection + diagnostics (pi/health/): hardware watchdog via systemd, reboot on kernel panic/lockup/hung
+# I/O, and a once-a-minute health line on the SD card (/var/lib/deye-diag/diag.log). 'remove' takes it all out.
+HEALTH_FILES=(
+  "90-deye-watchdog.conf:/etc/systemd/system.conf.d/90-deye-watchdog.conf:0644"
+  "90-deye-panic.conf:/etc/sysctl.d/90-deye-panic.conf:0644"
+  "deye-diag.sh:/usr/local/sbin/deye-diag.sh:0755"
+  "deye-diag.service:/etc/systemd/system/deye-diag.service:0644"
+  "deye-diag.timer:/etc/systemd/system/deye-diag.timer:0644"
+)
+TIMER_LINK=/etc/systemd/system/timers.target.wants/deye-diag.timer
+
+cmd_health() {
+  local d="$1" action="${2:-install}"; need_root health "$d" "$action"
+  [ "$action" = "install" ] || [ "$action" = "remove" ] || die "action must be 'install' or 'remove'"
+  local p rc; preflight "$d"
+  local C="$T/cmds" e src dst mode
+  if [ "$action" = "install" ]; then
+    for e in "${HEALTH_FILES[@]}"; do
+      src="${e%%:*}"; cp "$ROOT/pi/health/$src" "$T/$src"
+      ! grep -q $'\r' "$T/$src" || die "CRLF line endings in pi/health/$src"
+    done
+    {
+      ensure_dir /etc/systemd/system.conf.d 0
+      for e in "${HEALTH_FILES[@]}"; do
+        src="${e%%:*}"; dst="${e#*:}"; mode="${dst##*:}"; dst="${dst%:*}"
+        put "$T/$src" "$dst" 0 0 "0100${mode#0}"
+      done
+      case "$(kind "$TIMER_LINK")" in link) echo "rm $TIMER_LINK" ;; "") ;; *) die "$TIMER_LINK is not a symlink" ;; esac
+      echo "symlink $TIMER_LINK /etc/systemd/system/deye-diag.timer"
+    } > "$C"
+    echo ">> installing freeze protection on $p"
+    run_debugfs "$C"
+    echo ">> verifying"
+    for e in "${HEALTH_FILES[@]}"; do
+      src="${e%%:*}"; dst="${e#*:}"; mode="${dst##*:}"; dst="${dst%:*}"
+      verify "$dst" "$T/$src" 0 "$mode"
+    done
+    dbg "stat $TIMER_LINK" "$p" | grep -q 'Fast link dest: "/etc/systemd/system/deye-diag.timer"' \
+      || die "verify: $TIMER_LINK"
+    echo "  ok  link $TIMER_LINK"
+  else
+    {
+      for e in "${HEALTH_FILES[@]}"; do
+        dst="${e#*:}"; dst="${dst%:*}"
+        case "$(kind "$dst")" in file) echo "rm $dst" ;; "") ;; *) die "$dst is not a regular file" ;; esac
+      done
+      [ -z "$(kind "$TIMER_LINK")" ] || echo "rm $TIMER_LINK"
+      # only remove the directory if nothing else is in it
+      if [ "$(kind /etc/systemd/system.conf.d)" = dir ] \
+         && ! dbg "ls -l /etc/systemd/system.conf.d" "$p" | awk 'NF { print $NF }' | grep -vxE '\.|\.\.|90-deye-watchdog\.conf' | grep -q .; then
+        echo "rmdir /etc/systemd/system.conf.d"
+      fi
+    } > "$C"
+    echo ">> removing freeze protection from $p"
+    run_debugfs "$C"
+    for e in "${HEALTH_FILES[@]}" "x:$TIMER_LINK:x"; do
+      dst="${e#*:}"; dst="${dst%:*}"
+      [ -z "$(kind "$dst")" ] || die "verify: $dst still on the card"
+    done
+    echo "  ok  removed (the log in /var/lib/deye-diag stays)"
+  fi
+  verify_fsck
   echo "Eject: diskutil eject /dev/$d"
 }
 
@@ -354,6 +431,8 @@ cmd_show() {
   else
     echo "   journal: clean"
   fi
+  echo "== freeze protection (health)"; dbg "ls -l /etc/systemd/system.conf.d" "$p" | grep deye || echo "   watchdog: not installed"
+  dbg "stat $TIMER_LINK" "$p" | grep -q symlink && echo "   diag timer: enabled" || echo "   diag timer: not installed"
   has_bootloader "/dev/r$d" && echo "   bootloader (eGON.BT0 at 8 KiB): present" || echo "   bootloader: MISSING, the card will not boot"
 }
 
@@ -363,6 +442,7 @@ case "${1:-}" in
   check) [ $# -ge 2 ] || die "usage: $0 check diskN"; cmd_check "$2" ;;
   clone) [ $# -ge 2 ] || die "usage: sudo $0 clone diskN --erase diskN"; cmd_clone "$2" "${3:-}" "${4:-}" ;;
   write) [ $# -ge 3 ] || die "usage: sudo $0 write diskN test|prod"; cmd_write "$2" "$3" ;;
+  health) [ $# -ge 2 ] || die "usage: sudo $0 health diskN [install|remove]"; cmd_health "$2" "${3:-install}" ;;
   show)  [ $# -ge 2 ] || die "usage: sudo $0 show diskN"; cmd_show "$2" ;;
-  *) sed -n '2,25p' "$0"; exit 1 ;;
+  *) sed -n '2,24p' "$0"; exit 1 ;;
 esac

@@ -125,3 +125,21 @@ Power off → put the original card back → power on. (Or, if the clone is fine
 
 Same procedure on the clone card: pull it, `e2fsck`, `rm` + `write` the changed files, swap back.
 That's why the Pi side should stay dumb: decoding and logic live in the Worker.
+
+## Freeze protection (`pi/health/`, 2026-12-07)
+
+The Pi freezes every 1-3 days (wtmp shows unclean reboots back to Aug 2026, before the pusher). `/var/log` is
+armbian-ramlog: it reaches the card only at midnight or on a clean shutdown, so the minutes before a freeze are lost.
+`sudo tools/card.sh health diskN` (after `e2fsck -fy`, like `write`) installs, with root-owned files only:
+
+- `/etc/systemd/system.conf.d/90-deye-watchdog.conf`: `RuntimeWatchdogSec=14s`, systemd feeds the sunxi hardware
+  watchdog; a frozen board resets itself.
+- `/etc/sysctl.d/90-deye-panic.conf`: reboot 10 s after a kernel panic/oops. (The kernel has no soft-lockup or
+  hung-task detector, so those sysctls are not set.)
+- `deye-diag.timer` → `/usr/local/sbin/deye-diag.sh` every minute: one health line (load, memory, swap, temperature,
+  D-state count, top 3 processes by RSS) plus new journal warnings, appended to `/var/lib/deye-diag/diag.log` on the
+  card (rotates at 2 MB to `diag.log.1`). After a freeze, read it with `debugfs -c -R 'cat /var/lib/deye-diag/diag.log'`.
+
+The pusher heartbeat (0.1.1+) also carries `mem_avail_kb`, `swap_free_kb`, `swap_total_kb`, `load1`, `proc_rss_kb`
+(the bot's process) and `cpu_temp_c`, so the trend up to a freeze is in D1 without pulling the card.
+Undo: `sudo tools/card.sh health diskN remove` (the log stays).

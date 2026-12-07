@@ -20,7 +20,7 @@ from collections import deque
 
 from pysolarmanv5 import PySolarmanV5
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 REG_START = 588
 REG_COUNT = 88  # 588..675
 MAX_QUEUE = 2880  # 24 h at 30 s
@@ -43,6 +43,37 @@ def _uptime_s():
             return int(float(f.read().split()[0]))
     except Exception:
         return None
+
+
+def _sys_stats():
+    """Memory, load and temperature for the heartbeat, to see the trend before a freeze. Never raises."""
+    out = {}
+    try:
+        with open("/proc/meminfo") as f:
+            m = {k.rstrip(":"): int(v) for k, v, *_ in (line.split() for line in f) if v.isdigit()}
+        for key, name in (("MemAvailable", "mem_avail_kb"), ("SwapTotal", "swap_total_kb"), ("SwapFree", "swap_free_kb")):
+            if key in m:
+                out[name] = m[key]
+    except Exception:
+        pass
+    try:
+        with open("/proc/loadavg") as f:
+            out["load1"] = float(f.read().split()[0])
+    except Exception:
+        pass
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    out["proc_rss_kb"] = int(line.split()[1])
+    except Exception:
+        pass
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp") as f:
+            out["cpu_temp_c"] = round(int(f.read().strip()) / 1000, 1)
+    except Exception:
+        pass
+    return out
 
 
 class Pusher:
@@ -179,6 +210,7 @@ class Pusher:
             "read_errors": self._read_errors,
             "send_errors": self._send_errors,
             "last_error": self._last_error,
+            **_sys_stats(),
         }
 
     async def _send_once(self, session, aiohttp):

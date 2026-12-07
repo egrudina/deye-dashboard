@@ -1,0 +1,8 @@
+[Unit]
+Description=deye: one line of system health to /var/lib/deye-diag (diagnose freezes)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/deye-diag.sh
+Nice=-5
+TimeoutStartSec=50s
