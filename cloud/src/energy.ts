@@ -28,6 +28,10 @@ export interface HourRow {
   batt_charge_wh: number;
   batt_discharge_wh: number;
   grid_import_wh: number;
+  // Where the house's own consumption came from, moment by moment: grid first, then sun, the rest battery.
+  // Grid power above the load (battery charging, inverter losses) is not consumption and is not counted here.
+  grid_to_load_wh: number;
+  pv_to_load_wh: number;
   soc_min: number | null;
   soc_max: number | null;
   off_min: number;
@@ -35,12 +39,13 @@ export interface HourRow {
 
 export const HOUR_FIELDS = [
   "covered_s", "load_wh", "load_a_wh", "load_b_wh", "load_c_wh", "pv_wh",
-  "batt_charge_wh", "batt_discharge_wh", "grid_import_wh", "soc_min", "soc_max", "off_min",
+  "batt_charge_wh", "batt_discharge_wh", "grid_import_wh", "grid_to_load_wh", "pv_to_load_wh",
+  "soc_min", "soc_max", "off_min",
 ] as const;
 
 const emptyHour = (hour_ts: number): HourRow => ({
   hour_ts, covered_s: 0, load_wh: 0, load_a_wh: 0, load_b_wh: 0, load_c_wh: 0, pv_wh: 0,
-  batt_charge_wh: 0, batt_discharge_wh: 0, grid_import_wh: 0, soc_min: null, soc_max: null, off_min: 0,
+  batt_charge_wh: 0, batt_discharge_wh: 0, grid_import_wh: 0, grid_to_load_wh: 0, pv_to_load_wh: 0, soc_min: null, soc_max: null, off_min: 0,
 });
 
 const n = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? 0 : v);
@@ -50,6 +55,7 @@ function addSpan(h: HourRow, s: PowerSample, a: number, b: number) {
   const sec = (b - a) / 1000;
   const wh = sec / 3600;
   h.covered_s += sec;
+  const load = Math.max(0, n(s.load_total));
   h.load_wh += n(s.load_total) * wh;
   h.load_a_wh += n(s.load_a) * wh;
   h.load_b_wh += n(s.load_b) * wh;
@@ -57,8 +63,12 @@ function addSpan(h: HourRow, s: PowerSample, a: number, b: number) {
   h.pv_wh += Math.max(0, n(s.pv_w)) * wh;
   const bw = n(s.batt_w);
   if (bw < 0) h.batt_charge_wh += -bw * wh; else h.batt_discharge_wh += bw * wh;
-  if (s.grid_on) h.grid_import_wh += Math.max(0, n(s.grid_total_w)) * wh;
+  const grid = s.grid_on ? Math.max(0, n(s.grid_total_w)) : 0;
+  if (s.grid_on) h.grid_import_wh += grid * wh;
   else h.off_min += sec / 60;
+  const fromGrid = Math.min(load, grid);
+  h.grid_to_load_wh += fromGrid * wh;
+  h.pv_to_load_wh += Math.min(load - fromGrid, Math.max(0, n(s.pv_w))) * wh;
 }
 
 function addSoc(h: HourRow, soc: number | null) {
@@ -122,4 +132,9 @@ export function sumRows(rows: HourRow[], hour_ts = rows[0]?.hour_ts ?? 0): HourR
     if (r.soc_max != null) t.soc_max = t.soc_max == null ? r.soc_max : Math.max(t.soc_max, r.soc_max);
   }
   return t;
+}
+
+/** Share of consumption covered by sun and battery at the moment it was used (0..1), null without consumption. */
+export function selfSufficiency(r: Pick<HourRow, "load_wh" | "grid_to_load_wh">): number | null {
+  return r.load_wh > 0 ? Math.max(0, Math.min(1, 1 - r.grid_to_load_wh / r.load_wh)) : null;
 }

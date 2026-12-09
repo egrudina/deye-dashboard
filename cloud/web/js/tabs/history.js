@@ -93,9 +93,9 @@ function drawNow() {
 }
 
 function totals(days) {
-  const t = { load_wh: 0, load_a_wh: 0, load_b_wh: 0, load_c_wh: 0, pv_wh: 0, grid_import_wh: 0, batt_charge_wh: 0, batt_discharge_wh: 0, off_min: 0, soc_min: null, soc_max: null, hours: 0, outages: 0 };
+  const t = { load_wh: 0, load_a_wh: 0, load_b_wh: 0, load_c_wh: 0, pv_wh: 0, grid_import_wh: 0, grid_to_load_wh: 0, pv_to_load_wh: 0, batt_charge_wh: 0, batt_discharge_wh: 0, off_min: 0, soc_min: null, soc_max: null, hours: 0, outages: 0 };
   for (const d of days) {
-    for (const k of ["load_wh", "load_a_wh", "load_b_wh", "load_c_wh", "pv_wh", "grid_import_wh", "batt_charge_wh", "batt_discharge_wh", "off_min", "hours", "outages"]) t[k] += d[k] ?? 0;
+    for (const k of ["load_wh", "load_a_wh", "load_b_wh", "load_c_wh", "pv_wh", "grid_import_wh", "grid_to_load_wh", "pv_to_load_wh", "batt_charge_wh", "batt_discharge_wh", "off_min", "hours", "outages"]) t[k] += d[k] ?? 0;
     if (d.soc_min != null) t.soc_min = t.soc_min == null ? d.soc_min : Math.min(t.soc_min, d.soc_min);
     if (d.soc_max != null) t.soc_max = t.soc_max == null ? d.soc_max : Math.max(t.soc_max, d.soc_max);
   }
@@ -109,12 +109,14 @@ function drawSummary() {
   const title = range === "day" ? `Підсумок: ${f.weekday(midnightOf(endDate) + 12 * 3600e3)}` : `Підсумок за ${days.length} дн.`;
   if (t.hours === 0) { put(els.summary, h("h2", title), h("p.muted", "За цей період даних немає.")); return; }
 
-  // Where the consumed energy came from. Grid first, the rest is our own: battery, then sun.
+  // Where the consumed energy came from, counted moment by moment on the server: grid, sun, the rest battery.
+  // Grid energy above that went into charging the battery and inverter losses.
   const load = Math.max(0, t.load_wh);
-  const grid = Math.min(load, Math.max(0, t.grid_import_wh));
-  const batt = Math.min(load - grid, Math.max(0, t.batt_discharge_wh));
-  const sun = load - grid - batt;
+  const grid = Math.min(load, Math.max(0, t.grid_to_load_wh));
+  const sun = Math.min(load - grid, Math.max(0, t.pv_to_load_wh));
+  const batt = load - grid - sun;
   const self = load > 0 ? 1 - grid / load : null;
+  const gridExtra = Math.max(0, t.grid_import_wh - grid);
   const mix = [
     { name: "сонце", v: sun, color: "var(--s2)" },
     { name: "батарея", v: batt, color: "var(--s3)" },
@@ -138,10 +140,12 @@ function drawSummary() {
     h("h2", title),
     h("div.row",
       h("div", h("div.big", ...unit(f.kWh(load))), h("div.sub", "спожито")),
-      self != null ? h("div", { style: { textAlign: "right" } }, h("div.big", f.pct(self * 100)), h("div.sub", "без мережі")) : null),
+      self != null ? h("div", { style: { textAlign: "right" } }, h("div.big", f.pct(self * 100)), h("div.sub", "від сонця й батареї")) : null),
     mix.length ? bar : null, mix.length ? key : null,
     h("dl.kv",
       row("Сонце виробило", f.kWh(t.pv_wh)),
+      row("Взято з мережі", f.kWh(t.grid_import_wh)),
+      gridExtra >= 50 ? [h("dt.minor", "з них на заряд батареї й втрати"), h("dd.minor", f.kWh(gridExtra))] : null,
       row("Без світла", off),
       row("Заряд батареї", soc),
       row("Батарея віддала / взяла", `${f.kWhNum(t.batt_discharge_wh)} / ${f.kWh(t.batt_charge_wh)}`)),
@@ -162,7 +166,7 @@ function drawMain() {
     // Month: daily energy bars (sources).
     const c = h("div.chart"), lg = h("div.legend");
     put(els.main, h("h2", "Енергія по днях, кВт·год"), lg, c,
-      h("p.note", "Пунктир — скільки спожито. Автономність — частка споживання без мережі."));
+      h("p.note", "Пунктир — скільки спожито. Автономність — яку частку споживання покрили сонце й батарея (заряд батареї від мережі не рахується)."));
     legend(lg, [{ name: "Сонце", color: "--s2" }, { name: "З мережі", color: "--s4" }]);
     barChart(c, {
       label: "Енергія по днях",

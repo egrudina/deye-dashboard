@@ -1,5 +1,5 @@
 import { checkBearer, verifyAccess } from "./auth";
-import { HOUR_FIELDS, sumRows, type HourRow } from "./energy.ts";
+import { HOUR_FIELDS, selfSufficiency, sumRows, type HourRow } from "./energy.ts";
 import { ingest, type GridTransition } from "./ingest.ts";
 import { calibrate, rollup, solcast, yasno, type JobStatus } from "./jobs.ts";
 import { onCron, onIngest, pushEndpoints } from "./notify.ts";
@@ -290,7 +290,7 @@ async function apiDaily(env: Env, url: URL) {
     try { if (sc?.status === "ScheduleApplies") for (const [a, b] of JSON.parse(sc.slots) as [number, number][]) schedMin += b - a; } catch { /* */ }
     days.push({
       date: d, ...s, hours: rows.length,
-      self_sufficiency: s.load_wh > 0 ? Math.max(0, Math.min(1, 1 - s.grid_import_wh / s.load_wh)) : null,
+      self_sufficiency: selfSufficiency(s),
       forecast_wh: fcByDay.get(d) ?? null,
       scheduled_off_min: sc ? schedMin : null,
       schedule_status: sc?.status ?? null,

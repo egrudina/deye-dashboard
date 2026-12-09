@@ -1,7 +1,7 @@
 // GET /api/ha: one flat JSON for Home Assistant's REST integration (see docs/home-assistant.md).
 // Energy totals are running sums since the first sample (kWh, only ever increase) for HA's Energy dashboard.
 
-import { integrateSpan, type PowerSample } from "./energy.ts";
+import { integrateSpan, selfSufficiency, type PowerSample } from "./energy.ts";
 import { POWER_COLS } from "./jobs.ts";
 import { analyse, loadContext } from "./summary.ts";
 import { DAY, HOUR, MIN, addDays, kyivDate, kyivParts, kyivTime } from "./time.ts";
@@ -106,7 +106,7 @@ export async function haPayload(env: Env) {
     today_load_kwh: r3(ctx.today.load_wh / 1000),
     today_pv_kwh: r3(ctx.today.pv_wh / 1000),
     today_grid_import_kwh: r3(ctx.today.grid_import_wh / 1000),
-    today_self_sufficiency: ctx.today.load_wh > 0 ? Math.round(Math.max(0, 1 - ctx.today.grid_import_wh / ctx.today.load_wh) * 100) : null,
+    today_self_sufficiency: (() => { const v = selfSufficiency(ctx.today); return v == null ? null : Math.round(v * 100); })(),
     ...Object.fromEntries(Object.entries(totals).map(([k, v]) => [`total_${k}`, v])),
 
     // plan

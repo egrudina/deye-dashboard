@@ -1,6 +1,6 @@
 // Cron jobs: hourly energy rollups, Yasno schedule, Solcast forecast, calibration. Each job is independent.
 
-import { HOUR_FIELDS, MAX_GAP_MS, integrateHours, type PowerSample } from "./energy.ts";
+import { HOUR_FIELDS, MAX_GAP_MS, integrateHours, type HourRow, type PowerSample } from "./energy.ts";
 import { countCall, correctionFactor, markBusy, isThrottled, parseForecast, solcastDue, type SolcastBudget } from "./solcast.ts";
 import { getConfig, setConfig, setConfigStmt } from "./settings.ts";
 import { DAY, HOUR, kyivDate } from "./time.ts";
@@ -40,6 +40,7 @@ export async function rollup(env: Env, now = Date.now()): Promise<number> {
   const { results } = await env.DB.prepare(`SELECT ${POWER_COLS} FROM samples WHERE ts >= ? AND ts < ? ORDER BY ts`)
     .bind(from - MAX_GAP_MS, to + MAX_GAP_MS).all<PowerSample>();
   const rows = integrateHours(results, from, to, now);
+  await redoHours(env, from, now);
   if (!rows.length) {
     // Gap in data: move on so the backfill does not get stuck.
     if (to < Math.floor(now / HOUR) * HOUR) {
@@ -48,13 +49,41 @@ export async function rollup(env: Env, now = Date.now()): Promise<number> {
     }
     return 0;
   }
+  await upsertHours(env, rows, now);
+  return rows.length;
+}
+
+async function upsertHours(env: Env, rows: HourRow[], now: number) {
   const cols = ["hour_ts", ...HOUR_FIELDS, "updated_at"];
   const stmt = env.DB.prepare(
     `INSERT INTO hourly (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})
      ON CONFLICT(hour_ts) DO UPDATE SET ${[...HOUR_FIELDS, "updated_at"].map((c) => `${c} = excluded.${c}`).join(", ")}`,
   );
   await env.DB.batch(rows.map((r) => stmt.bind(r.hour_ts, ...HOUR_FIELDS.map((k) => r[k]), now)));
-  return rows.length;
+}
+
+/**
+ * One-off recompute of old hours (after new hourly columns, see migrations/0003): config `hourly_redo` = {next},
+ * 7 days per run up to `upTo` (where the normal rollup starts), then the key is deleted. Failures only log.
+ */
+async function redoHours(env: Env, upTo: number, now: number) {
+  const st = await getConfig<{ next: number | null }>(env.DB, "hourly_redo");
+  if (!st) return;
+  try {
+    const from = st.next ?? upTo;
+    const to = Math.min(from + 7 * DAY, upTo);
+    if (from < to) {
+      const { results } = await env.DB.prepare(`SELECT ${POWER_COLS} FROM samples WHERE ts >= ? AND ts < ? ORDER BY ts`)
+        .bind(from - MAX_GAP_MS, to + MAX_GAP_MS).all<PowerSample>();
+      const rows = integrateHours(results, from, to);
+      if (rows.length) await upsertHours(env, rows, now);
+    }
+    if (to >= upTo) await env.DB.prepare("DELETE FROM config WHERE key = 'hourly_redo'").run();
+    else await setConfig(env.DB, "hourly_redo", { next: to });
+    log("info", "hourly redo", { from, to });
+  } catch (e) {
+    log("warn", "hourly redo failed", { error: String(e) });
+  }
 }
 
 // ---------- Yasno ----------

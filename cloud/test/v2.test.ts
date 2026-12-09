@@ -78,6 +78,24 @@ test("energy: last-hour span and sumRows", () => {
   assert.equal(Math.round(sum.load_wh), 1200);
 });
 
+test("energy: consumption split moment by moment (grid, sun, battery); grid charging the battery is not consumption", () => {
+  const h0 = Date.parse("2026-11-13T10:00:00Z");
+  const s = [
+    smp(h0, { load_total: 1000, grid_total_w: 2500, batt_w: -1400, pv_w: 0 }),          // grid covers the load and charges
+    smp(h0 + 3 * 60_000, { load_total: 1000, grid_on: 0, grid_total_w: 0, pv_w: 400, batt_w: 600 }), // outage: sun + battery
+    smp(h0 + 6 * 60_000, { load_total: 1000, grid_total_w: 200, pv_w: 3000, batt_w: -2200 }), // sunny, small grid draw
+    smp(h0 + 9 * 60_000, { load_total: 1000, grid_total_w: 0, pv_w: 0, batt_w: 1000 }),    // battery at night
+    smp(h0 + 12 * 60_000),
+  ];
+  // Four 3-minute spans (0.05 h each).
+  const [r] = integrateHours(s, h0, h0 + HOUR);
+  assert.equal(Math.round(r.load_wh), 200);
+  assert.equal(Math.round(r.grid_import_wh), 135);  // (2500 + 200) × 0.05
+  assert.equal(Math.round(r.grid_to_load_wh), 60);  // (1000 + 200) × 0.05
+  assert.equal(Math.round(r.pv_to_load_wh), 60);    // (400 + 800) × 0.05
+  assert.equal(Math.round(sumRows([r, r]).pv_to_load_wh), 120);
+});
+
 // ---------- Yasno ----------
 
 const yasnoBody = {
