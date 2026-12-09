@@ -302,6 +302,7 @@ function drawSun() {
   }
 }
 
+const OUTAGES_SHOWN = 5;
 function drawOutages() {
   const { log } = cache;
   const real = log.real;
@@ -317,7 +318,8 @@ function drawOutages() {
   put(els.outages, 
     h("h2", "Відключення"),
     typical ? h("p.note", `Типова тривалість: ${f.duration(typical)} (${log.durations_ms.length} відключень за період)`) : null,
-    real.length ? h("ul.list", items) : h("p.muted", "За останні 30 днів відключень не було."),
+    real.length ? h("ul.list", items.slice(0, OUTAGES_SHOWN)) : h("p.muted", "За останні 30 днів відключень не було."),
+    items.length > OUTAGES_SHOWN ? h("details", h("summary", `Раніші відключення (${items.length - OUTAGES_SHOWN})`), h("ul.list", items.slice(OUTAGES_SHOWN))) : null,
     h("details", h("summary", `За графіком Yasno (${log.scheduled.length})`), sched.length ? h("ul.list", sched) : h("p.muted", "Немає збережених графіків.")),
     changes.length ? h("details", h("summary", `Зміни графіка (${changes.length})`), h("ul.list", changes)) : null,
   );
