@@ -145,6 +145,11 @@ rest:
         value_template: "{{ value_json.today_self_sufficiency }}"
         unit_of_measurement: "%"
         state_class: measurement
+      - name: "Deye Частка сонця сьогодні"
+        unique_id: deye_today_sun_share
+        value_template: "{{ value_json.today_sun_share }}"
+        unit_of_measurement: "%"
+        state_class: measurement
       - name: "Deye Спожито всього"
         unique_id: deye_total_load_kwh
         value_template: "{{ value_json.total_load_kwh }}"

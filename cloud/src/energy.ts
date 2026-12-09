@@ -134,6 +134,11 @@ export function sumRows(rows: HourRow[], hour_ts = rows[0]?.hour_ts ?? 0): HourR
   return t;
 }
 
+/** Share of consumption the panels covered at the moment it was used (0..1), null without consumption. */
+export function sunShare(r: Pick<HourRow, "load_wh" | "pv_to_load_wh">): number | null {
+  return r.load_wh > 0 ? Math.max(0, Math.min(1, r.pv_to_load_wh / r.load_wh)) : null;
+}
+
 /** Share of consumption covered by sun and battery at the moment it was used (0..1), null without consumption. */
 export function selfSufficiency(r: Pick<HourRow, "load_wh" | "grid_to_load_wh">): number | null {
   return r.load_wh > 0 ? Math.max(0, Math.min(1, 1 - r.grid_to_load_wh / r.load_wh)) : null;

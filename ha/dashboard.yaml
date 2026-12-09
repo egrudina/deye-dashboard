@@ -82,8 +82,10 @@ views:
             name: "Прогноз на завтра"
           - entity: sensor.deye_potreba_za_dobu
             name: "Потреба за добу"
+          - entity: sensor.deye_chastka_sontsia_sogodni
+            name: "Від сонця сьогодні"
           - entity: sensor.deye_avtonomnist_sogodni
-            name: "Автономність сьогодні"
+            name: "Без мережі сьогодні"
       - type: history-graph
         title: Потужність, 24 год
         hours_to_show: 24

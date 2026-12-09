@@ -1,7 +1,7 @@
 // GET /api/ha: one flat JSON for Home Assistant's REST integration (see docs/home-assistant.md).
 // Energy totals are running sums since the first sample (kWh, only ever increase) for HA's Energy dashboard.
 
-import { integrateSpan, selfSufficiency, type PowerSample } from "./energy.ts";
+import { integrateSpan, selfSufficiency, sunShare, type PowerSample } from "./energy.ts";
 import { POWER_COLS } from "./jobs.ts";
 import { analyse, loadContext } from "./summary.ts";
 import { DAY, HOUR, MIN, addDays, kyivDate, kyivParts, kyivTime } from "./time.ts";
@@ -11,6 +11,7 @@ import { setConfig } from "./settings.ts";
 const iso = (ts: number | null | undefined) => (ts == null ? null : new Date(ts).toISOString());
 const r1 = (v: number | null | undefined) => (v == null || !Number.isFinite(v) ? null : Math.round(v * 10) / 10);
 const r3 = (v: number) => Math.round(v * 1000) / 1000;
+const pct = (v: number | null) => (v == null ? null : Math.round(v * 100));
 const mm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
 const slotsText = (d: { status: string; slots: [number, number][] } | null | undefined) =>
   !d ? null : d.status !== "ScheduleApplies" ? d.status : d.slots.length ? d.slots.map(([a, b]) => `${mm(a)}–${mm(b)}`).join(", ") : "немає";
@@ -106,7 +107,8 @@ export async function haPayload(env: Env) {
     today_load_kwh: r3(ctx.today.load_wh / 1000),
     today_pv_kwh: r3(ctx.today.pv_wh / 1000),
     today_grid_import_kwh: r3(ctx.today.grid_import_wh / 1000),
-    today_self_sufficiency: (() => { const v = selfSufficiency(ctx.today); return v == null ? null : Math.round(v * 100); })(),
+    today_self_sufficiency: pct(selfSufficiency(ctx.today)),
+    today_sun_share: pct(sunShare(ctx.today)),
     ...Object.fromEntries(Object.entries(totals).map(([k, v]) => [`total_${k}`, v])),
 
     // plan

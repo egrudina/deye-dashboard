@@ -25,6 +25,7 @@ s("today_load_kwh", "Спожито сьогодні", "kWh", "energy", "total")
 s("today_pv_kwh", "Сонце сьогодні", "kWh", "energy", "total")
 s("today_grid_import_kwh", "З мережі сьогодні", "kWh", "energy", "total")
 s("today_self_sufficiency", "Автономність сьогодні", "%", None, "measurement")
+s("today_sun_share", "Частка сонця сьогодні", "%", None, "measurement")
 for k, n in [("load", "Спожито всього"), ("load_a", "Спожито фаза A всього"), ("load_b", "Спожито фаза B всього"),
              ("load_c", "Спожито фаза C всього"), ("pv", "Сонце всього"), ("grid_import", "З мережі всього"),
              ("batt_charge", "Батарея заряджено всього"), ("batt_discharge", "Батарея віддала всього")]:
@@ -161,7 +162,8 @@ views:
 {ent('sun_forecast_rest_kwh', 'Прогноз до кінця дня')}
 {ent('sun_forecast_tomorrow_kwh', 'Прогноз на завтра')}
 {ent('need_today_kwh', 'Потреба за добу')}
-{ent('today_self_sufficiency', 'Автономність сьогодні')}
+{ent('today_sun_share', 'Від сонця сьогодні')}
+{ent('today_self_sufficiency', 'Без мережі сьогодні')}
       - type: history-graph
         title: Потужність, 24 год
         hours_to_show: 24
