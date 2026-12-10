@@ -281,6 +281,54 @@ function ghost(proj: Projection | null): { soc: number; at: number | null; kind:
   return { soc: last.soc, at: last.t, kind: "horizon" };
 }
 
+export interface DayOutlook {
+  date: string;
+  sun_wh: number | null;         // expected sun over the whole day (today: so far + forecast); null without a forecast
+  use_wh: number;                // expected house use over the whole day
+  sun_to_load_wh: number | null; // the part of use the sun covers directly (same meaning as "від сонця" in History)
+  off_ms: number | null;         // time without grid over the whole day (today: real so far + schedule); null without a schedule
+  off_so_far_ms: number;         // today: real time without grid so far
+  schedule: "known" | "waiting" | "emergency" | "none";
+  min_soc: number | null;        // lowest charge from now to the end of the day, pessimistic scenario
+}
+
+/** Today and tomorrow at a glance: sun, time without grid, lowest charge. Past parts of today are real data. */
+export function dayOutlook(ctx: Context, a: Analysis): DayOutlook[] {
+  const now = ctx.now, today = kyivDate(now);
+  const fresh = a.schedule.fetched_at != null && now - a.schedule.fetched_at < 6 * HOUR;
+  const pts = a.proj?.points ?? [];
+  return [today, addDays(today, 1)].map((date) => {
+    const start = kyivTime(date, 0), end = kyivTime(addDays(date, 1), 0), from = Math.max(start, now);
+    const isToday = date === today;
+    // Point i carries step i's load, sun and grid; step i spans points[i].t .. points[i+1].t.
+    let useWh = 0, sunWh = 0, sunToLoad = 0, minSoc: number | null = null;
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const p = pts[i], q = pts[i + 1];
+      const lo = Math.max(p.t, from), hi = Math.min(q.t, end);
+      if (hi <= lo) continue;
+      const hrs = (hi - lo) / HOUR;
+      useWh += p.load_w * hrs; sunWh += p.pv_w * hrs; sunToLoad += Math.min(p.load_w, p.pv_w) * hrs;
+    }
+    for (const p of pts) if (p.t >= from && p.t <= end) minSoc = Math.min(minSoc ?? 100, p.soc_low);
+    const hasFc = ctx.forecast.some((p) => p.period_end > from && p.period_end - 30 * 60_000 < end);
+    const soFar = isToday ? ctx.today : null;
+    const day = ctx.days.home.find((d) => d.date === date) ?? null;
+    const schedule = day?.status === "EmergencyShutdowns" ? "emergency" : fresh && scheduleApplies(day) ? "known" : day?.status === "WaitingForSchedule" ? "waiting" : "none";
+    const offSoFar = soFar ? soFar.off_min * 60_000 : 0;
+    const planned = a.homeIntervals.reduce((s, i) => s + Math.max(0, Math.min(i.end, end) - Math.max(i.start, from)), 0);
+    return {
+      date,
+      sun_wh: hasFc || soFar ? (soFar?.pv_wh ?? 0) + (hasFc ? sunWh : 0) : null,
+      use_wh: (soFar?.load_wh ?? 0) + useWh,
+      sun_to_load_wh: hasFc || soFar ? (soFar?.pv_to_load_wh ?? 0) + (hasFc ? sunToLoad : 0) : null,
+      off_ms: schedule === "known" ? offSoFar + planned : null,
+      off_so_far_ms: offSoFar,
+      schedule,
+      min_soc: minSoc,
+    };
+  });
+}
+
 /** GET /api/plan */
 export function planPayload(ctx: Context, a: Analysis) {
   const now = ctx.now;
@@ -303,6 +351,7 @@ export function planPayload(ctx: Context, a: Analysis) {
     sample: ctx.sample ? { ts: ctx.sample.ts, soc: ctx.sample.soc, grid_on: ctx.sample.grid_on } : null,
     grid_since: ctx.gridSince,
     typical_outage_ms: a.typicalOutageMs,
+    outlook: dayOutlook(ctx, a),
   };
 }
 

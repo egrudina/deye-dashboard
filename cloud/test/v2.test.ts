@@ -6,7 +6,7 @@ import { correctionFactor, countCall, markBusy, forecastAt, forecastEnergy, pars
 import { loadProfile, median, project, type ProjectionInput } from "../src/projection.ts";
 import { headline, fmtClock } from "../src/headline.ts";
 import { kyivDate, kyivMinuteOfDay, kyivOffsetMin, kyivTime, addDays, HOUR } from "../src/time.ts";
-import { dropBlips, intervalsFromDays, outageDurations } from "../src/summary.ts";
+import { dayOutlook, dropBlips, intervalsFromDays, outageDurations, type Analysis, type Context } from "../src/summary.ts";
 import { mergeSettings, DEFAULT_SETTINGS } from "../src/settings.ts";
 
 // ---------- time ----------
@@ -445,4 +445,35 @@ test("energy totals: rolled-up hours + raw tail = one integration, whatever the 
       assert.ok(Math.abs(rolled[k] + tail[k] - whole[k]) < 1e-6, `${k} cut=${h}h: ${rolled[k] + tail[k]} vs ${whole[k]}`);
     }
   }
+});
+
+test("plan outlook: today = real so far + plan for the rest; tomorrow without a schedule has no hours", () => {
+  const today = "2026-12-10", now = kyivTime(today, 12 * 60);
+  const pts = [];
+  // Flat 1 kW load, 2 kW sun 12:00–14:00, charge falling to 40% at midnight then 30%.
+  for (let t = now; t <= now + 48 * HOUR; t += HOUR) {
+    const h = (t - kyivTime(today, 0)) / HOUR;
+    pts.push({ t, grid_on: true, load_w: 1000, pv_w: h >= 12 && h < 14 ? 2000 : 0, pv_low_w: 0, soc: 50, soc_low: h <= 24 ? 40 : 30 });
+  }
+  const ctx = {
+    now, forecast: [{ period_end: now + HOUR, p10: 0, p50: 2, p90: 2 }],
+    today: { pv_wh: 500, load_wh: 10000, pv_to_load_wh: 400, off_min: 60 },
+    days: { home: [{ date: today, status: "ScheduleApplies", slots: [[16 * 60, 20 * 60]], fetched_at: now }], neighbour: [] },
+  } as unknown as Context;
+  const a = {
+    proj: { points: pts }, homeIntervals: [{ start: kyivTime(today, 16 * 60), end: kyivTime(today, 20 * 60) }],
+    schedule: { fetched_at: now },
+  } as unknown as Analysis;
+  const [t0, t1] = dayOutlook(ctx, a);
+  assert.equal(t0.use_wh, 10000 + 12 * 1000);
+  assert.equal(t0.sun_wh, 500 + 4000);
+  assert.equal(t0.sun_to_load_wh, 400 + 2000);
+  assert.equal(t0.off_ms, HOUR + 4 * HOUR);
+  assert.equal(t0.schedule, "known");
+  assert.equal(t0.min_soc, 40);
+  assert.equal(t1.schedule, "none");
+  assert.equal(t1.off_ms, null);
+  assert.equal(t1.sun_wh, null); // no forecast for tomorrow
+  assert.equal(t1.use_wh, 24000);
+  assert.equal(t1.min_soc, 30);
 });

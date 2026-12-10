@@ -43,7 +43,7 @@ function renderNow() {
   const socLegend = h("div.legend"), powLegend = h("div.legend");
 
   root.replaceChildren(
-    h("section.card", h("p", { style: { margin: 0, fontWeight: 600 } }, d.headline?.text ?? ""), h("p.note", CONF[d.confidence] ?? "")),
+    h("section.card", h("p", { style: { margin: 0, fontWeight: 600 } }, d.headline?.text ?? ""), outlook(d), h("p.note", CONF[d.confidence] ?? "")),
     h("section.card",
       h("h2", "Наступні 48 годин"),
       lanes,
@@ -90,6 +90,34 @@ function renderNow() {
     ],
     emptyText: "Прогнозу немає",
   });
+}
+
+const nf1 = new Intl.NumberFormat("uk-UA", { maximumFractionDigits: 1 });
+const hours = (ms) => `${nf1.format(Math.round(ms / 1800e3) / 2)} год`;
+
+/** Today and tomorrow at a glance: sun, time without grid, lowest charge. */
+function outlook(d) {
+  const days = d.outlook ?? [];
+  if (!days.length) return null;
+  const cell = (v, sub, bad) => h(bad ? "div.ol-cell.bad" : "div.ol-cell", h("div.v", v), sub ? h("div.l", sub) : null);
+  const sun = (o) => o.sun_wh == null ? cell("—", "прогнозу немає")
+    : cell(`~${f.kWh(o.sun_wh)}`, o.use_wh > 0 && o.sun_to_load_wh != null ? `${f.pct((o.sun_to_load_wh / o.use_wh) * 100)} споживання` : null);
+  const off = (o, i) => {
+    if (o.schedule === "known") {
+      const sub = [`${f.pct((o.off_ms / 864e5) * 100)} доби`];
+      if (i === 0 && o.off_so_far_ms >= 30 * 60e3) sub.push(`уже ${hours(o.off_so_far_ms)}`);
+      return cell(o.off_ms < 15 * 60e3 ? "немає" : hours(o.off_ms), sub.join(", "));
+    }
+    const why = o.schedule === "emergency" ? "екстрені відключення" : o.schedule === "waiting" ? "графік ще не опубліковано" : "графіка немає";
+    return i === 0 && o.off_so_far_ms >= 30 * 60e3 ? cell(`${hours(o.off_so_far_ms)}+`, `поки що; ${why}`) : cell("—", why);
+  };
+  // Without a schedule the projection assumes the grid stays on: its lowest charge would look too good.
+  const soc = (o) => o.min_soc == null ? cell("—") : o.schedule !== "known" ? cell("—", "залежить від графіка") : o.min_soc <= d.floor_pct + 0.5
+    ? cell(f.pct(o.min_soc), "батарея може сісти", true) : cell(f.pct(o.min_soc), "у гіршому разі");
+  const row = (label, fn) => [h("div.ol-k", label), ...days.map(fn)];
+  return h("div.outlook",
+    h("div"), ...days.map((_, i) => h("div.ol-h", i === 0 ? "Сьогодні" : "Завтра")),
+    ...row("Сонце", sun), ...row("Без світла", off), ...row("Найнижчий заряд", soc));
 }
 
 function offSpans(points) {
